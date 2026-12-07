@@ -11,8 +11,11 @@
 // longest solutions. No clock and no randomness anywhere, so two runs write
 // byte-identical answers.
 //
-// All lookup tables are generated at startup from the cubie move definitions
-// below (a few seconds), which keeps the repository tiny.
+// The search normally runs in the compiled WebAssembly core (solver.c ->
+// solver.wasm) for speed; this file carries the identical search in
+// TypeScript as a verified fallback. All lookup tables are generated at
+// startup from the cubie move definitions below, which keeps the
+// repository tiny.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -487,10 +490,12 @@ function initTables(): void {
       }
     }
   }
-  // The twist-flip table is the one table too slow to rebuild by BFS at
-  // startup, so it ships with the entry: 4-bit packed distances (max 9),
-  // brotli-compressed in tables-tf.br next to this file. The BFS below is
-  // a fallback that rebuilds the identical table if the file is missing.
+  // The twist-flip table is the slowest table to rebuild by BFS. If a
+  // precomputed copy (4-bit packed distances, brotli-compressed) sits next
+  // to this file it is loaded; otherwise the BFS below rebuilds the
+  // identical table. The entry ships without the precomputed copy: the
+  // WebAssembly core builds its own tables, and this JavaScript fallback
+  // pays the BFS once.
   pruneTF = loadTwistFlip() ?? buildTwistFlip(TM11);
   pruneCS = new Uint8Array(N_CP * N_SP).fill(255);
   {
@@ -1035,6 +1040,7 @@ function buildViews(facelets: string): View[] {
 
 type CubeJob = {
   id: string;
+  facelets: string;
   views: View[];
   best: number[] | null;
   done: boolean;
@@ -1136,22 +1142,107 @@ function solveSet(jobs: CubeJob[], totalBudget: number): void {
 }
 
 // ---------------------------------------------------------------------------
+// WebAssembly search core (solver.c, compiled to solver.wasm).
+//
+// The same two-phase search as the JavaScript solver below, compiled: it
+// spends the shared node budget roughly an order of magnitude faster, so
+// the ladder reaches deeper shortenings inside the same wall. The wrapper
+// builds the six views per cube exactly as the JavaScript path does, the
+// core returns the best moves per cube in view coordinates, and the
+// wrapper maps them back and verifies each solution before trusting it.
+// Any failure (no WebAssembly, wrong set size, a solution that does not
+// solve) falls back to the JavaScript solver, so the entry never depends
+// on the compiled core alone.
+// ---------------------------------------------------------------------------
+
+const WASM_BUDGET = 20000000n;
+
+function buildViewsLight(facelets: string): View[] {
+  const views: View[] = [];
+  for (const rot of ROTATIONS) {
+    const rotated = parseFacelets(relabelCentres(rotateFacelets(facelets, rot.perm)))!;
+    for (const inverted of [false, true]) {
+      const cube = inverted ? invertCube(rotated) : rotated;
+      views.push({
+        cube,
+        provenLB: 0,
+        search: null,
+        triedB: -1,
+        triedRound: -1,
+        toOriginal: (moves) => {
+          const seq = inverted ? invertMoves(moves) : moves;
+          return seq.map((m) => rot.faceBack[(m / 3) | 0] * 3 + (m % 3));
+        },
+      });
+    }
+  }
+  return views;
+}
+
+function solveSetWasm(jobs: CubeJob[]): boolean {
+  if (jobs.length !== 10) return false;
+  let W: any;
+  try {
+    const bytes = readFileSync(new URL('./solver.wasm', import.meta.url));
+    const mod = new WebAssembly.Module(bytes);
+    W = new WebAssembly.Instance(mod, {}).exports;
+    W.init();
+  } catch {
+    return false;
+  }
+  const mem = new Uint8Array(W.memory.buffer);
+  const inPtr: number = W.input_ptr();
+  jobs.forEach((job, ci) => {
+    job.views.forEach((v, vi) => {
+      const base = inPtr + (ci * 6 + vi) * 40;
+      mem.set(v.cube.cp, base);
+      mem.set(v.cube.co, base + 8);
+      mem.set(v.cube.ep, base + 16);
+      mem.set(v.cube.eo, base + 28);
+    });
+  });
+  W.solve_set(WASM_BUDGET);
+  const out = new Int32Array(W.memory.buffer, W.output_ptr(), 120);
+  const outBytes = new Uint8Array(W.memory.buffer, W.output_ptr(), 480);
+  for (let ci = 0; ci < jobs.length; ci++) {
+    const job = jobs[ci];
+    if (job.done) continue;
+    const len = out[ci * 12];
+    const view = out[ci * 12 + 1];
+    if (len < 0 || len > 40 || view < 0 || view >= 6) return false;
+    const moves = [...outBytes.slice(ci * 48 + 8, ci * 48 + 8 + len)];
+    const orig = simplify(job.views[view].toOriginal(moves));
+    const cube = parseFacelets(job.facelets)!;
+    applyMoves(cube, orig);
+    if (!isSolved(cube)) return false;
+    job.best = orig;
+    job.done = true;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Entry point: read every instance under the input dir, write solutions.
 // ---------------------------------------------------------------------------
 
 function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  initTables();
   const ids = readdirSync(I).sort();
   const jobs: CubeJob[] = [];
   for (const id of ids) {
     const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
     const cube = parseFacelets(facelets);
     if (!cube) throw new Error(`${id}/cube.txt names no cube`);
-    jobs.push({ id, views: buildViews(facelets), best: isSolved(cube) ? [] : null, done: isSolved(cube) });
+    jobs.push({ id, facelets, views: buildViewsLight(facelets), best: isSolved(cube) ? [] : null, done: isSolved(cube) });
   }
-  solveSet(jobs, TOTAL_BUDGET);
+  if (!solveSetWasm(jobs)) {
+    initTables();
+    for (const job of jobs) {
+      if (!job.done) job.views = buildViews(job.facelets);
+    }
+    solveSet(jobs, TOTAL_BUDGET);
+  }
   for (const job of jobs) {
     mkdirSync(join(O, job.id), { recursive: true });
     writeFileSync(join(O, job.id, 'solution.txt'), (job.best ?? []).map(moveName).join(' ') + '\n');
