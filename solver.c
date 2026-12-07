@@ -31,7 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define MAX_PHASE1 13
+#define MAX_PHASE1 14
 #define BALL_DEPTH 6
 #define MITM_DEPTH 8
 #define NCUBES 10
@@ -205,7 +205,6 @@ static uint8_t twistFlip[2187 * 2048];
 static uint8_t cornerSlicePerm[40320 * 24];
 static uint8_t edgeSlicePerm[40320 * 24];
 static uint8_t cpDist[40320];
-static uint8_t twistDist[2187];
 
 static const uint8_t P2_MOVES[10] = {0,1,2, 9,10,11, 4,7,13,16}; /* U U2 U' D D2 D' R2 F2 L2 B2 */
 
@@ -294,7 +293,18 @@ static int phase2_lb(int cp, int ep, int sp) {
 /* Table generation                                                    */
 /* ------------------------------------------------------------------ */
 
-static uint32_t bfsQueue[1 << 23];
+static uint32_t scratchQ[1 << 25];
+#define bfsQueue scratchQ
+#define ballFr scratchQ
+#define ballNx (scratchQ + (1 << 22))
+static uint16_t *const mitmFcp = (uint16_t *)scratchQ;
+static uint16_t *const mitmFep = (uint16_t *)scratchQ + (1 << 22);
+static uint16_t *const mitmNcp = (uint16_t *)scratchQ + (2 << 22);
+static uint16_t *const mitmNep = (uint16_t *)scratchQ + (3 << 22);
+static uint8_t *const mitmFsp = (uint8_t *)scratchQ + (8 << 22);
+static uint8_t *const mitmFmv = (uint8_t *)scratchQ + (9 << 22);
+static uint8_t *const mitmNsp = (uint8_t *)scratchQ + (10 << 22);
+static uint8_t *const mitmNmv = (uint8_t *)scratchQ + (11 << 22);
 
 static void build_move_tables(void) {
   Cubie c, n;
@@ -349,8 +359,6 @@ static void bfs_pair(uint8_t *tab, int nA, int nB, const uint16_t *mvA, const ui
   }
 }
 
-static uint16_t mitmFcp[1 << 22], mitmFep[1 << 22], mitmNcp[1 << 22], mitmNep[1 << 22];
-static uint8_t mitmFsp[1 << 22], mitmFmv[1 << 22], mitmNsp[1 << 22], mitmNmv[1 << 22];
 
 static void build_mitm(void) {
   mitm_put(p2key(0, 0, 0), 0, -1);
@@ -383,7 +391,6 @@ static void build_mitm(void) {
   }
 }
 
-static uint32_t ballFr[1 << 22], ballNx[1 << 22];
 
 static void build_ball(void) {
   uint32_t start = 494u;
@@ -406,6 +413,7 @@ static void build_ball(void) {
     if (nf == 0) break;
   }
 }
+
 
 static void bfs1(uint8_t *tab, int n, const uint16_t *mv) {
   for (int i = 0; i < n; i++) tab[i] = 255;
@@ -438,7 +446,6 @@ int init(void) {
   bfs_pair(cornerSlicePerm, 40320, 24, cpMove, spMove, 0, P2_MOVES, 10);
   bfs_pair(edgeSlicePerm, 40320, 24, epMove, spMove, 0, P2_MOVES, 10);
   bfs1(cpDist, 40320, cpMove);
-  bfs1(twistDist, 2187, twistMove);
   build_mitm();
   build_ball();
   return 0;
@@ -604,7 +611,6 @@ typedef struct {
   uint8_t ncand, candIdx;
   uint8_t candMove[18];
   uint16_t ct[18], cf[18], cs[18], ccp[18];
-  uint8_t cep[18][12];
   uint8_t ccd[18];
 } Frame;
 
@@ -703,26 +709,33 @@ static int bs_run(BoundSearch *bs, uint64_t cap) {
       if (d == bs->target) { bs->depth--; continue; }
       int lb1 = phase1_lb_lim(fr->t, fr->f, fr->s, bs->target - d);
       if (d + lb1 > bs->target || d + fr->cd > bs->B) { bs->depth--; continue; }
-      /* Build ordered candidates. */
+      /* Build ordered candidates: transitions first, bounds second, so
+       * the table lookups overlap instead of serializing. */
       int nc = 0;
       int key[18];
+      int cmv[18], cnt[18], cnf[18], cns[18], cncp[18], cnm = 0;
       for (int m = 0; m < 18; m++) {
         int face = m / 3, axis = face % 3;
         if (face == fr->prevFace) continue;
         if (axis == fr->prevAxis && face < fr->prevFace) continue;
-        int nt = twistMove[fr->t * 18 + m];
-        int nf = flipMove[fr->f * 18 + m];
-        int ns = sliceMove[fr->s * 18 + m];
+        cmv[cnm] = m;
+        cnt[cnm] = twistMove[fr->t * 18 + m];
+        cnf[cnm] = flipMove[fr->f * 18 + m];
+        cns[cnm] = sliceMove[fr->s * 18 + m];
+        cncp[cnm] = cpMove[fr->cp * 18 + m];
+        cnm++;
+      }
+      for (int ci = 0; ci < cnm; ci++) {
+        int m = cmv[ci];
+        int nt = cnt[ci], nf = cnf[ci], ns = cns[ci], ncp = cncp[ci];
         int nlb = phase1_lb_lim(nt, nf, ns, bs->target - d - 1);
         if (d + 1 + nlb > bs->target) continue;
-        int ncp = cpMove[fr->cp * 18 + m];
         int ncd = corner_lb(ncp, nt);
         if (d + 1 + ncd > bs->B) continue;
         int j = nc++;
         fr->candMove[j] = m;
         fr->ct[j] = nt; fr->cf[j] = nf; fr->cs[j] = ns;
         fr->ccp[j] = ncp;
-        for (int i = 0; i < 12; i++) fr->cep[j][i] = fr->ep[MOVE_CUBIE[m].ep[i]];
         fr->ccd[j] = ncd;
         key[j] = nlb * 32 + ncd;
         while (j > 0 && key[j - 1] > key[j]) {
@@ -733,7 +746,6 @@ static int bs_run(BoundSearch *bs, uint64_t cap) {
           tv = fr->cf[j]; fr->cf[j] = fr->cf[j - 1]; fr->cf[j - 1] = tv;
           tv = fr->cs[j]; fr->cs[j] = fr->cs[j - 1]; fr->cs[j - 1] = tv;
           tv = fr->ccp[j]; fr->ccp[j] = fr->ccp[j - 1]; fr->ccp[j - 1] = tv;
-          for (int i = 0; i < 12; i++) { uint8_t te = fr->cep[j][i]; fr->cep[j][i] = fr->cep[j - 1][i]; fr->cep[j - 1][i] = te; }
           uint8_t td = fr->ccd[j]; fr->ccd[j] = fr->ccd[j - 1]; fr->ccd[j - 1] = td;
           j--;
         }
@@ -748,7 +760,7 @@ static int bs_run(BoundSearch *bs, uint64_t cap) {
       Frame *ch = &bs->frames[d + 1];
       ch->t = fr->ct[j]; ch->f = fr->cf[j]; ch->s = fr->cs[j];
       ch->cp = fr->ccp[j];
-      for (int i = 0; i < 12; i++) ch->ep[i] = fr->cep[j][i];
+      for (int i = 0; i < 12; i++) ch->ep[i] = fr->ep[MOVE_CUBIE[m].ep[i]];
       ch->cd = fr->ccd[j];
       ch->prevFace = m / 3;
       ch->prevAxis = (m / 3) % 3;
@@ -855,7 +867,7 @@ int solve_set(uint64_t budget) {
   }
   /* Improvement ladder: cheap rounds first, phase-1 depth 12 before 13. */
   static const uint64_t caps[] = {20000, 60000, 200000, 600000, 2000000, 6000000, 20000000, 60000000};
-  static const int maxTargets[] = {12, 12, 13, 13, 13, 13, 13, 13};
+  static const int maxTargets[] = {12, 12, 13, 13, 13, 14, 14, 14};
   for (int round = 0; round < 8 && g_nodes < budget; round++) {
     int order[NCUBES];
     for (int i = 0; i < NCUBES; i++) order[i] = i;
