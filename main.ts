@@ -1155,7 +1155,10 @@ function solveSet(jobs: CubeJob[], totalBudget: number): void {
 // on the compiled core alone.
 // ---------------------------------------------------------------------------
 
-const WASM_BUDGET = 20000000n;
+// Calibrated on the practice set: table generation plus 14M nodes runs
+// in roughly 12 s of CPU, leaving a wide margin under the 60 s wall even
+// on a slower or throttled grader core.
+const WASM_BUDGET = 14000000n;
 
 function buildViewsLight(facelets: string): View[] {
   const views: View[] = [];
